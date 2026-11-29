@@ -79,7 +79,15 @@ export class CollegeUpdatesRepository {
 
     const lockToken = randomUUID();
     const result = await locks.updateOne(
-      { _id: "loyola-homepage", leaseUntil: { $lte: now } },
+      {
+        _id: "loyola-homepage",
+        $or: [
+          { leaseUntil: { $lte: now } },
+          // Migrate the previous cooldown document, which has nextAllowedAt
+          // but no leaseUntil, so it cannot leave the scraper stuck.
+          { leaseUntil: { $exists: false } },
+        ],
+      },
       {
         $set: {
           leaseUntil: new Date(now.getTime() + leaseMs),
