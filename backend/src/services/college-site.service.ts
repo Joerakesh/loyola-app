@@ -1,8 +1,10 @@
 import axios from "axios";
+import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 
 const SITE_ORIGIN = "https://www.loyolacollege.edu";
-const HOME_URL = `${SITE_ORIGIN}/`;
+const HOME_URL = `${SITE_ORIGIN}/index`;
+const HOME_FALLBACK_URL = `${SITE_ORIGIN}/`;
 const CALENDAR_URL = `${SITE_ORIGIN}/acnew`;
 const CACHE_TTL_MS = 5 * 60_000;
 
@@ -50,50 +52,107 @@ let cache: CachedUpdates | null = null;
 let inFlight: Promise<CollegeUpdates> | null = null;
 
 const http = axios.create({
-  timeout: 15_000,
-  headers: {
-    "User-Agent": "LoyolaStudentApp/1.0 (+https://github.com/Joerakesh/loyola-app)",
-    Accept: "text/html,application/xhtml+xml",
-  },
+  timeout: 20_000,
   maxRedirects: 5,
+  responseType: "text",
+  transformResponse: [(data) => data],
+  headers: {
+    "User-Agent": "Mozilla/5.0 (compatible; LoyolaStudentApp/1.0; +https://github.com/Joerakesh/loyola-app)",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+    Referer: SITE_ORIGIN + "/",
+  },
 });
 
 function clean(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
+  return value.replace(/[\s\u00a0]+/g, " ").trim();
 }
 
-function absoluteUrl(href: string): string {
+function stableId(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+function absoluteUrl(href: string | undefined, baseUrl = HOME_URL): string {
+  if (!href) return baseUrl;
   try {
-    const url = new URL(href, SITE_ORIGIN);
-    return url.protocol === "http:" || url.protocol === "https:"
-      ? url.toString()
-      : SITE_ORIGIN;
+    const url = new URL(href, baseUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return baseUrl;
+    return url.toString();
   } catch {
-    return SITE_ORIGIN;
+    return baseUrl;
   }
 }
 
-function stableId(url: string, title: string): string {
-  return Buffer.from(`${url}| ${title}`).toString("base64url").slice(0, 32);
+function headingText($: cheerio.CheerioAPI, node: cheerio.Element): string {
+  return clean($(node).text()).toLocaleLowerCase("en");
+}
+
+function findHeading(
+  $: cheerio.CheerioAPI,
+  expected: string,
+): cheerio.Element | undefined {
+  return $("h1,h2,h3,h4,h5,h6")
+    .toArray()
+    .find((node) => headingText($, node) === expected.toLocaleLowerCase("en"));
+}
+
+function isHeading(node: cheerio.Element): boolean {
+  return /^h[1-6]$/i.test(node.tagName);
+}
+
+function collectLinksUntilHeading(
+  $: cheerio.CheerioAPI,
+  start: cheerio.Element,
+  stopHeadings: Set<string>,
+): cheerio.Element[] {
+  const elements = $("body").find("*").toArray();
+  const startIndex = elements.indexOf(start);
+  if (startIndex < 0) return [];
+
+  const links: cheerio.Element[] = [];
+  for (let index = startIndex + 1; index < elements.length; index += 1) {
+    const node = elements[index];
+    if (!node) continue;
+
+    if (isHeading(node) && stopHeadings.has(headingText($, node))) break;
+
+    if (node.tagName === "a" && $(node).attr("href")) {
+      links.push(node);
+    }
+  }
+  return links;
 }
 
 function scrapeAnnouncements($: cheerio.CheerioAPI): CollegeAnnouncement[] {
-  const section = $('section[aria-label*="Events and announcements" i]').first();
-  const scope = section.length ? section : $("body");
+  const heading = findHeading($, "Announcements");
+  if (!heading) {
+    throw new Error("Loyola homepage structure changed: the Announcements heading was not found");
+  }
+
+  const links = collectLinksUntilHeading(
+    $,
+    heading,
+    new Set(["upcoming events", "campus news", "latest", "the jesuits"]),
+  );
   const seen = new Set<string>();
 
-  return scope.find("h6 a[href]").toArray().flatMap((node) => {
+  return links.flatMap((node) => {
     const link = $(node);
     const title = clean(link.text());
     const href = link.attr("href");
-    if (!title || !href || href.startsWith("#")) return [];
+    if (
+      !title ||
+      !href ||
+      /^(view all|read more|know more|explore|close)$/i.test(title)
+    ) return [];
 
     const url = absoluteUrl(href);
-    if (seen.has(url)) return [];
-    seen.add(url);
+    const key = url + "|" + title.toLocaleLowerCase("en");
+    if (seen.has(key)) return [];
+    seen.add(key);
 
     return [{
-      id: stableId(url, title),
+      id: stableId(key),
       title,
       url,
       source: "Loyola College",
@@ -101,51 +160,140 @@ function scrapeAnnouncements($: cheerio.CheerioAPI): CollegeAnnouncement[] {
   });
 }
 
+const EVENT_STOP_HEADINGS = new Set([
+  "the jesuits",
+  "about loyola college",
+  "administration",
+  "campus news",
+  "latest",
+  "moments captured",
+  "event gallery",
+  "loyola in numbers",
+  "our partners",
+  "recruiters",
+]);
+
+const DATE_PATTERN =
+  /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?(?:\s*[-–—]\s*(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+)?\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?)?/i;
+
+function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.Cheerio<cheerio.AnyNode> {
+  let current = $(heading).parent();
+  let fallback = current;
+
+  // Select the smallest ancestor containing a date. The published event cards
+  // include a title, department, date and venue, but their wrapper classes vary.
+  for (let depth = 0; depth < 7 && current.length; depth += 1) {
+    const text = clean(current.text());
+    if (DATE_PATTERN.test(text)) return current;
+    fallback = current;
+    current = current.parent();
+  }
+  return fallback;
+}
+
+function getEventLink(
+  $: cheerio.CheerioAPI,
+  heading: cheerio.Element,
+  card: cheerio.Cheerio<cheerio.AnyNode>,
+): string {
+  const headingLink = $(heading).find("a[href]").first();
+  if (headingLink.length) return absoluteUrl(headingLink.attr("href"));
+
+  const parentLink = $(heading).closest("a[href]");
+  if (parentLink.length) return absoluteUrl(parentLink.attr("href"));
+
+  const links = card.find("a[href]").toArray();
+  const preferred = links.find((node) =>
+    /web link|register|registration|brochure|details/i.test(clean($(node).text())),
+  );
+  return preferred
+    ? absoluteUrl($(preferred).attr("href"))
+    : HOME_URL;
+}
+
 function scrapeEvents($: cheerio.CheerioAPI): CollegeEvent[] {
-  const section = $('section[aria-label*="Events and announcements" i]').first();
-  const scope = section.length ? section : $("body");
+  const start = findHeading($, "Upcoming Events");
+  if (!start) {
+    throw new Error("Loyola homepage structure changed: the Upcoming Events heading was not found");
+  }
+
+  const elements = $("body").find("*").toArray();
+  const startIndex = elements.indexOf(start);
+  if (startIndex < 0) return [];
+
   const seen = new Set<string>();
+  const events: CollegeEvent[] = [];
 
-  return scope.find("h3 a[href]").toArray().flatMap((node) => {
-    const link = $(node);
-    const title = clean(link.text());
-    const href = link.attr("href");
-    if (!title || !href || href.startsWith("#")) return [];
+  for (let index = startIndex + 1; index < elements.length; index += 1) {
+    const node = elements[index];
+    if (!node) continue;
+    if (isHeading(node) && EVENT_STOP_HEADINGS.has(headingText($, node))) break;
+    if (!/^h[3-5]$/i.test(node.tagName)) continue;
 
-    const url = absoluteUrl(href);
-    if (seen.has(url)) return [];
-    seen.add(url);
+    const title = clean($(node).text());
+    if (!title || /^(view all events|upcoming events)$/i.test(title)) continue;
 
-    const card = link.closest("article").length
-      ? link.closest("article")
-      : link.parent().parent();
-    const details = clean(card.text()).replace(title, "").trim();
-    const lines = card.text().split(/\n+/).map(clean).filter(Boolean);
-    const dateLabel = lines.find((line) =>
-      /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}/i.test(line),
+    const card = getEventCard($, node);
+    const cardText = clean(card.text());
+    const dateLabel = cardText.match(DATE_PATTERN)?.[0];
+    const detailText = clean(cardText.replace(title, ""));
+    const textParts = card.find("p,small,li,span").toArray()
+      .map((part) => clean($(part).text()))
+      .filter((part) => part && part !== title);
+
+    const department = textParts.find((part) =>
+      /department|institute|school|dean of students|resource centre|resource center|office of/i.test(part),
     );
-    const department = lines.find((line) =>
-      /department|institute|centre|center|college|school/i.test(line),
+    const location = textParts.find((part) =>
+      /hall|auditorium|campus|building|seminar room|seminar hall|block|laboratory|lab/i.test(part),
     );
-    const location = lines.find((line) =>
-      /hall|room|block|auditorium|campus|lab/i.test(line),
-    );
+    const url = getEventLink($, node, card);
+    const key = title.toLocaleLowerCase("en") + "|" + url;
+    if (seen.has(key)) continue;
+    seen.add(key);
 
-    return [{
-      id: stableId(url, title),
+    events.push({
+      id: stableId(key),
       title,
       url,
-      details,
+      details: detailText,
       ...(department ? { department } : {}),
       ...(dateLabel ? { dateLabel } : {}),
       ...(location ? { location } : {}),
-    }];
-  });
+    });
+  }
+
+  return events;
+}
+
+/**
+ * Exported for fixture-based tests. We require both section headings so a
+ * changed upstream layout cannot be mistaken for a successful empty scrape.
+ */
+export function parseHomepageHtml(html: string): {
+  announcements: CollegeAnnouncement[];
+  events: CollegeEvent[];
+} {
+  const $ = cheerio.load(html);
+  const pageTitle = clean($("title").first().text());
+  const bodyText = clean($("body").text()).slice(0, 500);
+
+  if (/attention required|access denied|just a moment|cloudflare|request blocked/i.test(pageTitle + " " + bodyText)) {
+    throw new Error("Loyola returned a bot-protection or access-denied page instead of homepage content");
+  }
+
+  const announcements = scrapeAnnouncements($);
+  const events = scrapeEvents($);
+  if (announcements.length === 0 && events.length === 0) {
+    throw new Error("Loyola homepage was parsed but contained no announcements or upcoming events");
+  }
+
+  return { announcements, events };
 }
 
 function scrapeCalendar($: cheerio.CheerioAPI): CollegeUpdates["calendar"] {
   const month = clean(
-    $("h1, h2, h3, h4")
+    $("h1,h2,h3,h4")
       .toArray()
       .map((node) => clean($(node).text()))
       .find((text) =>
@@ -157,7 +305,7 @@ function scrapeCalendar($: cheerio.CheerioAPI): CollegeUpdates["calendar"] {
   const seen = new Set<string>();
 
   $("table tr").each((_, row) => {
-    const cells = $(row).find("th, td").toArray().map((cell) => clean($(cell).text()));
+    const cells = $(row).find("th,td").toArray().map((cell) => clean($(cell).text()));
     if (cells.length < 2) return;
 
     const dateLabel = cells[0] ?? "";
@@ -165,7 +313,7 @@ function scrapeCalendar($: cheerio.CheerioAPI): CollegeUpdates["calendar"] {
     const dayOrderCell = cells[2] ?? "";
     if (!dateLabel || /^date$/i.test(dateLabel) || !/\d/.test(dateLabel)) return;
 
-    const key = `${dateLabel}| ${event}| ${dayOrderCell}`;
+    const key = `${dateLabel}|${event}|${dayOrderCell}`;
     if (seen.has(key)) return;
     seen.add(key);
 
@@ -178,78 +326,82 @@ function scrapeCalendar($: cheerio.CheerioAPI): CollegeUpdates["calendar"] {
     });
   });
 
-  // Some calendar layouts expose their day cells as data attributes instead
-  // of a table. Keep this fallback deliberately conservative.
   if (entries.length === 0) {
     $("[data-date]").each((_, node) => {
       const dateLabel = clean($(node).attr("data-date") ?? "");
-      const event = clean($(node).find("[class*='event'], [class*='title']").text());
+      const event = clean($(node).find("[class*='event'],[class*='title']").text());
       const dayOrder = clean($(node).find("[class*='day-order']").text());
-      if (!dateLabel) return;
-      entries.push({
-        dateLabel,
-        event,
-        ...(dayOrder ? { dayOrder } : {}),
-      });
+      if (dateLabel) entries.push({ dateLabel, event, ...(dayOrder ? { dayOrder } : {}) });
     });
   }
 
-  return {
-    month,
-    entries,
-    sourceUrl: CALENDAR_URL,
-  };
+  return { month, entries, sourceUrl: CALENDAR_URL };
 }
 
 async function fetchHtml(url: string): Promise<string> {
-  const response = await http.get<string>(url, {
-    responseType: "text",
-    transformResponse: [(data) => data],
-  });
-  return response.data;
+  try {
+    const response = await http.get<string>(url);
+    const html = typeof response.data === "string" ? response.data : "";
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`upstream HTTP ${response.status}`);
+    }
+    if (!html || html.length < 500) {
+      throw new Error(`upstream returned an empty or unexpectedly short HTML document (${html.length} bytes)`);
+    }
+    return html;
+  } catch (error) {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status;
+      const suffix = status ? `HTTP ${status}` : error.code ?? "network error";
+      throw new Error(`Unable to fetch Loyola page ${url}: ${suffix} - ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+async function fetchHomepage(): Promise<{ html: string; sourceUrl: string }> {
+  try {
+    return { html: await fetchHtml(HOME_URL), sourceUrl: HOME_URL };
+  } catch (error) {
+    // The root path is retained as a compatibility fallback for older redirects.
+    // Do not retry a 403/429: that would only repeat a blocked request.
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/HTTP 404|HTTP 410/i.test(message)) throw error;
+    return { html: await fetchHtml(HOME_FALLBACK_URL), sourceUrl: HOME_FALLBACK_URL };
+  }
 }
 
 async function scrape(): Promise<CollegeUpdates> {
-  const [homeHtml, calendarHtml] = await Promise.all([
-    fetchHtml(HOME_URL),
+  const [homepage, calendarHtml] = await Promise.all([
+    fetchHomepage(),
     fetchHtml(CALENDAR_URL),
   ]);
-
-  const home = cheerio.load(homeHtml);
-  const calendarPage = cheerio.load(calendarHtml);
+  const parsed = parseHomepageHtml(homepage.html);
+  const calendar = scrapeCalendar(cheerio.load(calendarHtml));
 
   return {
-    announcements: scrapeAnnouncements(home),
-    events: scrapeEvents(home),
-    calendar: scrapeCalendar(calendarPage),
-    sources: {
-      homepage: HOME_URL,
-      calendar: CALENDAR_URL,
-    },
+    ...parsed,
+    calendar,
+    sources: { homepage: homepage.sourceUrl, calendar: CALENDAR_URL },
     fetchedAt: new Date().toISOString(),
   };
 }
 
 export class CollegeSiteService {
-  async scrapeForArchive(): Promise<Pick<CollegeUpdates, "announcements" | "events" | "sources" | "fetchedAt">> {
-    const homeHtml = await fetchHtml(HOME_URL);
-    const home = cheerio.load(homeHtml);
+  async scrapeForArchive(): Promise<
+    Pick<CollegeUpdates, "announcements" | "events" | "sources" | "fetchedAt">
+  > {
+    const homepage = await fetchHomepage();
+    const parsed = parseHomepageHtml(homepage.html);
     return {
-      announcements: scrapeAnnouncements(home),
-      events: scrapeEvents(home),
-      sources: {
-        homepage: HOME_URL,
-        calendar: CALENDAR_URL,
-      },
+      ...parsed,
+      sources: { homepage: homepage.sourceUrl, calendar: CALENDAR_URL },
       fetchedAt: new Date().toISOString(),
     };
   }
 
   async getUpdates(options: { refresh?: boolean } = {}): Promise<CollegeUpdates> {
-    if (!options.refresh && cache && cache.expiresAt > Date.now()) {
-      return cache.value;
-    }
-
+    if (!options.refresh && cache && cache.expiresAt > Date.now()) return cache.value;
     if (!options.refresh && inFlight) return inFlight;
 
     inFlight = scrape()
