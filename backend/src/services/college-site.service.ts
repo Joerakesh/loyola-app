@@ -176,7 +176,7 @@ const EVENT_STOP_HEADINGS = new Set([
 const DATE_PATTERN =
   /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?(?:\s*[-–—]\s*(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+)?\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?)?/i;
 
-function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.Cheerio<cheerio.Element> {
+function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.Cheerio<cheerio.AnyNode> {
   let current = $(heading).parent();
   let fallback = current;
 
@@ -194,7 +194,7 @@ function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.
 function getEventLink(
   $: cheerio.CheerioAPI,
   heading: cheerio.Element,
-  card: cheerio.Cheerio<cheerio.Element>,
+  card: cheerio.Cheerio<cheerio.AnyNode>,
 ): string {
   const headingLink = $(heading).find("a[href]").first();
   if (headingLink.length) return absoluteUrl(headingLink.attr("href"));
