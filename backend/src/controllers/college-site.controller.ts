@@ -3,7 +3,7 @@ import { collegeSiteService } from "../services/college-site.service.js";
 import { collegeUpdatesRepository } from "../repositories/college-updates.repository.js";
 import { academicCalendarRepository } from "../repositories/academic-calendar.repository.js";
 
-const SNAPSHOT_REFRESH_AFTER_MS = 6 * 60 * 60 * 1000;
+const SNAPSHOT_REFRESH_AFTER_MS = 60 * 60 * 1000;
 
 type RefreshResult = {
   acquired: boolean;
@@ -15,31 +15,34 @@ type RefreshResult = {
 
 export class CollegeSiteController {
   private async refreshArchive(): Promise<RefreshResult> {
-    const acquired = await collegeUpdatesRepository.acquireScrapeSlot();
-    if (!acquired) return { acquired: false };
+    const lockToken = await collegeUpdatesRepository.acquireScrapeSlot();
+    if (!lockToken) return { acquired: false };
 
-    const snapshot = await collegeSiteService.scrapeForArchive();
-    if (snapshot.announcements.length === 0 && snapshot.events.length === 0) {
-      throw new Error(
-        "Homepage parser returned no announcements or events; refusing to overwrite the last known-good archive",
-      );
+    try {
+      const snapshot = await collegeSiteService.scrapeForArchive();
+      if (snapshot.announcements.length === 0 && snapshot.events.length === 0) {
+        throw new Error(
+          "Homepage parser returned no announcements or events; refusing to overwrite the last known-good archive",
+        );
+      }
+
+      const result = await collegeUpdatesRepository.archive(snapshot);
+      console.info("Loyola homepage scrape completed", {
+        changed: result.changed,
+        version: result.version,
+        announcements: result.announcements,
+        events: result.events,
+        fetchedAt: snapshot.fetchedAt,
+        source: snapshot.sources.homepage,
+      });
+      return { acquired: true, ...result };
+    } finally {
+      // Release immediately after this scrape finishes. This is not a cooldown.
+      await collegeUpdatesRepository.releaseScrapeSlot(lockToken);
     }
-
-    const result = await collegeUpdatesRepository.archive(snapshot);
-    console.info("Loyola homepage scrape completed", {
-      changed: result.changed,
-      version: result.version,
-      announcements: result.announcements,
-      events: result.events,
-      fetchedAt: snapshot.fetchedAt,
-      source: snapshot.sources.homepage,
-    });
-    return { acquired: true, ...result };
   }
 
   private async getCalendarForCurrentMonth(sourceUrl: string) {
-    // Use the college's local timezone. UTC can still be on the previous
-    // calendar day/month during the first 5.5 hours of an Indian day.
     const parts = new Intl.DateTimeFormat("en-CA", {
       timeZone: "Asia/Kolkata",
       year: "numeric",
@@ -67,10 +70,8 @@ export class CollegeSiteController {
       const isStale = !snapshot || !Number.isFinite(fetchedAt) ||
         Date.now() - fetchedAt >= SNAPSHOT_REFRESH_AFTER_MS;
 
-      // Vercel serverless functions may be frozen immediately after a response;
-      // do not fire-and-forget a refresh from this request. Refresh inline only
-      // when the archive is missing or stale, then fall back to stale data if
-      // Loyola is temporarily unavailable.
+      // Refresh inline when the archive is missing or at least one hour old.
+      // Keep serving the last known-good snapshot if Loyola is unavailable.
       if (isStale) {
         try {
           const refreshed = await this.refreshArchive();
@@ -118,7 +119,7 @@ export class CollegeSiteController {
       if (!result.acquired) {
         return res.status(429).json({
           status: "error",
-          message: "A Loyola homepage refresh is already running or was started within the last five minutes. Try again shortly.",
+          message: "A Loyola homepage refresh is currently running. Try again shortly.",
         });
       }
 
