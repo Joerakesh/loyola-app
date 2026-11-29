@@ -1,0 +1,32 @@
+name: Refresh Loyola homepage updates
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loyola-homepage-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger the Loyola updates scraper
+        env:
+          REFRESH_URL: https://loyola-app-livid.vercel.app/api/v1/college/updates/scrape
+        run: |
+          curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            --retry 3 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            --max-time 90 \
+            "$REFRESH_URL"
