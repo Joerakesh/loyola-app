@@ -1,7 +1,7 @@
 import axios from "axios";
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
-import type { AnyNode, Element } from "domhandler";
+import { isTag, type AnyNode, type Element } from "domhandler";
 
 const SITE_ORIGIN = "https://www.loyolacollege.edu";
 const HOME_URL = `${SITE_ORIGIN}/index`;
@@ -84,7 +84,7 @@ function absoluteUrl(href: string | undefined, baseUrl = HOME_URL): string {
   }
 }
 
-function headingText($: cheerio.CheerioAPI, node: Element): string {
+function headingText($: cheerio.CheerioAPI, node: AnyNode): string {
   return clean($(node).text()).toLocaleLowerCase("en");
 }
 
@@ -94,11 +94,11 @@ function findHeading(
 ): Element | undefined {
   return $("h1,h2,h3,h4,h5,h6")
     .toArray()
-    .find((node) => headingText($, node) === expected.toLocaleLowerCase("en"));
+    .find((node) => isTag(node) && headingText($, node) === expected.toLocaleLowerCase("en"));
 }
 
-function isHeading(node: Element): boolean {
-  return /^h[1-6]$/i.test(node.tagName);
+function isHeading(node: AnyNode): boolean {
+  return isTag(node) && /^h[1-6]$/i.test(node.tagName);
 }
 
 function collectLinksUntilHeading(
@@ -117,7 +117,7 @@ function collectLinksUntilHeading(
 
     if (isHeading(node) && stopHeadings.has(headingText($, node))) break;
 
-    if (node.tagName === "a" && $(node).attr("href")) {
+    if (isTag(node) && node.tagName === "a" && $(node).attr("href")) {
       links.push(node);
     }
   }
@@ -205,7 +205,7 @@ function getEventLink(
 
   const links = card.find("a[href]").toArray();
   const preferred = links.find((node) =>
-    /web link|register|registration|brochure|details/i.test(clean($(node).text())),
+    isTag(node) && /web link|register|registration|brochure|details/i.test(clean($(node).text())),
   );
   return preferred
     ? absoluteUrl($(preferred).attr("href"))
@@ -229,7 +229,7 @@ function scrapeEvents($: cheerio.CheerioAPI): CollegeEvent[] {
     const node = elements[index];
     if (!node) continue;
     if (isHeading(node) && EVENT_STOP_HEADINGS.has(headingText($, node))) break;
-    if (!/^h[3-5]$/i.test(node.tagName)) continue;
+    if (!isTag(node) || !/^h[3-5]$/i.test(node.tagName)) continue;
 
     const title = clean($(node).text());
     if (!title || /^(view all events|upcoming events)$/i.test(title)) continue;
