@@ -1,6 +1,7 @@
 import axios from "axios";
 import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
+import type { AnyNode, Element } from "domhandler";
 
 const SITE_ORIGIN = "https://www.loyolacollege.edu";
 const HOME_URL = `${SITE_ORIGIN}/index`;
@@ -83,33 +84,33 @@ function absoluteUrl(href: string | undefined, baseUrl = HOME_URL): string {
   }
 }
 
-function headingText($: cheerio.CheerioAPI, node: cheerio.Element): string {
+function headingText($: cheerio.CheerioAPI, node: Element): string {
   return clean($(node).text()).toLocaleLowerCase("en");
 }
 
 function findHeading(
   $: cheerio.CheerioAPI,
   expected: string,
-): cheerio.Element | undefined {
+): Element | undefined {
   return $("h1,h2,h3,h4,h5,h6")
     .toArray()
     .find((node) => headingText($, node) === expected.toLocaleLowerCase("en"));
 }
 
-function isHeading(node: cheerio.Element): boolean {
+function isHeading(node: Element): boolean {
   return /^h[1-6]$/i.test(node.tagName);
 }
 
 function collectLinksUntilHeading(
   $: cheerio.CheerioAPI,
-  start: cheerio.Element,
+  start: Element,
   stopHeadings: Set<string>,
-): cheerio.Element[] {
+): Element[] {
   const elements = $("body").find("*").toArray();
   const startIndex = elements.indexOf(start);
   if (startIndex < 0) return [];
 
-  const links: cheerio.Element[] = [];
+  const links: Element[] = [];
   for (let index = startIndex + 1; index < elements.length; index += 1) {
     const node = elements[index];
     if (!node) continue;
@@ -176,7 +177,7 @@ const EVENT_STOP_HEADINGS = new Set([
 const DATE_PATTERN =
   /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?(?:\s*[-–—]\s*(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+)?\d{1,2}(?:st|nd|rd|th)?(?:,?\s+20\d{2})?)?/i;
 
-function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.Cheerio<cheerio.AnyNode> {
+function getEventCard($: cheerio.CheerioAPI, heading: Element): cheerio.Cheerio<AnyNode> {
   let current = $(heading).parent();
   let fallback = current;
 
@@ -193,8 +194,8 @@ function getEventCard($: cheerio.CheerioAPI, heading: cheerio.Element): cheerio.
 
 function getEventLink(
   $: cheerio.CheerioAPI,
-  heading: cheerio.Element,
-  card: cheerio.Cheerio<cheerio.AnyNode>,
+  heading: Element,
+  card: cheerio.Cheerio<AnyNode>,
 ): string {
   const headingLink = $(heading).find("a[href]").first();
   if (headingLink.length) return absoluteUrl(headingLink.attr("href"));
