@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Collection, Document } from "mongodb";
 import { getDb } from "../config/mongo.js";
 import type {
@@ -21,13 +21,11 @@ interface StoredSnapshot extends CollegeUpdatesSnapshot {
 
 interface ScrapeLock {
   _id: string;
-  nextAllowedAt: Date;
-  lastStartedAt?: Date;
+  leaseUntil: Date;
+  lockToken?: string;
 }
 
 function contentHash(snapshot: CollegeUpdatesSnapshot): string {
-  // Sort copies by stable ID so harmless source ordering changes do not
-  // create a new archive version.
   const stable = {
     announcements: [...snapshot.announcements].sort((a, b) => a.id.localeCompare(b.id)),
     events: [...snapshot.events].sort((a, b) => a.id.localeCompare(b.id)),
@@ -61,23 +59,50 @@ export class CollegeUpdatesRepository {
     return { latest, versions };
   }
 
-  async acquireScrapeSlot(cooldownMs = 5 * 60_000): Promise<boolean> {
+  /**
+   * Acquire a short lease only while a scrape is running. There is no
+   * post-scrape cooldown; releaseScrapeSlot() frees it as soon as work ends.
+   * The lease recovers automatically if a serverless invocation is killed.
+   */
+  async acquireScrapeSlot(leaseMs = 2 * 60_000): Promise<string | null> {
     const db = await getDb();
-    // This collection uses a string _id, unlike MongoDB's default ObjectId.
     const locks: Collection<ScrapeLock> = db.collection<ScrapeLock>(
       "college_updates_scrape_locks",
     );
     const now = new Date();
+
     await locks.updateOne(
       { _id: "loyola-homepage" },
-      { $setOnInsert: { nextAllowedAt: new Date(0) } },
+      { $setOnInsert: { leaseUntil: new Date(0) } },
       { upsert: true },
     );
+
+    const lockToken = randomUUID();
     const result = await locks.updateOne(
-      { _id: "loyola-homepage", nextAllowedAt: { $lte: now } },
-      { $set: { nextAllowedAt: new Date(now.getTime() + cooldownMs), lastStartedAt: now } },
+      { _id: "loyola-homepage", leaseUntil: { $lte: now } },
+      {
+        $set: {
+          leaseUntil: new Date(now.getTime() + leaseMs),
+          lockToken,
+        },
+      },
     );
-    return result.modifiedCount === 1;
+
+    return result.modifiedCount === 1 ? lockToken : null;
+  }
+
+  async releaseScrapeSlot(lockToken: string): Promise<void> {
+    const db = await getDb();
+    const locks: Collection<ScrapeLock> = db.collection<ScrapeLock>(
+      "college_updates_scrape_locks",
+    );
+    await locks.updateOne(
+      { _id: "loyola-homepage", lockToken },
+      {
+        $set: { leaseUntil: new Date(0) },
+        $unset: { lockToken: "" },
+      },
+    );
   }
 
   async getLatest(): Promise<CollegeUpdatesSnapshot | null> {
@@ -120,7 +145,6 @@ export class CollegeUpdatesRepository {
       archivedAt: new Date(),
     };
 
-    // Write the immutable history record before replacing the latest pointer.
     await versions.insertOne(stored as unknown as Document);
     await latest.replaceOne({ key }, stored as unknown as Document, { upsert: true });
 
